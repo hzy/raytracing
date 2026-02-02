@@ -46,7 +46,9 @@ struct Hit { float t; vec3 n; int id; vec2 uv; };
 // Intersections
 float iPlane(Ray r, vec3 n, float d) {
     float denom = dot(n, r.d);
-    if (abs(denom) > 1e-6) {
+    // Modified to Single-sided: Only intersect if ray is opposing normal (entering the surface)
+    // This allows the camera to see through the back of walls
+    if (denom < -1e-6) {
         float t = (d - dot(n, r.o)) / denom;
         return t >= EPSILON ? t : INFINITY;
     }
