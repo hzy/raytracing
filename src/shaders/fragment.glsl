@@ -270,6 +270,8 @@ void main() {
     vec3 throughput = vec3(1.0);
     vec3 radiance = vec3(0.0);
     
+    bool lastSpecular = true; // First ray counts as specular (direct vision)
+
     for (int i = 0; i < MAX_BOUNCES; i++) {
         Hit h = intersect(Ray(ro, rd));
         
@@ -284,8 +286,10 @@ void main() {
         
         // Emissive
         if (h.id == 6) {
-            radiance += throughput * vec3(15.0); // Bright light
-            break; // Light absorbs
+            if (lastSpecular) {
+                radiance += throughput * vec3(15.0);
+            }
+            break; 
         }
         
         // Material props
@@ -314,26 +318,71 @@ void main() {
              rough = 0.1; // Shiny plastic
         }
         
-        // Update ray
-        ro = p + n * EPSILON;
-        
+        vec3 nextRo = p + n * EPSILON;
+        vec3 nextRd;
+
         if (metal > 0.5) {
-            // Specular Reflection
+            // Specular Reflection (Keep as is, NEE not efficient for specular)
             vec3 reflected = reflect(rd, n);
-            // Roughness jitter
-            vec3 randomDir = cosineSampleHemisphere(n); // Not perfect for roughness but okay
-            rd = normalize(mix(reflected, randomDir, rough * rough)); 
+            vec3 randomDir = cosineSampleHemisphere(n);
+            nextRd = normalize(mix(reflected, randomDir, rough * rough)); 
             
             // Fresnel (Schlick)
             float f0 = 0.04; 
-            f0 = mix(f0, 1.0, metal); // For metal, F0 is albedo (actually we should use albedo for Tint)
-            // Simplified metal workflow:
-            throughput *= albedo; 
+            f0 = mix(f0, 1.0, metal);
+            throughput *= albedo; // Simplified metal workflow
+            lastSpecular = true;
         } else {
-            // Diffuse Lambertian
-            rd = cosineSampleHemisphere(n);
+            // Diffuse: Apply Next Event Estimation (Explicit Light Sampling)
+            lastSpecular = false;
+            
+            // 1. Sample Light Directly
+            // Light Geometry: Square at y=1.99, size=0.5x0.5, centered at 0,0
+            float lightArea = 0.5 * 0.5;
+            vec3 lightEmission = vec3(15.0);
+            vec3 lightN = vec3(0, -1, 0);
+            
+            // Random point on light
+            vec2 rLight = vec2(rand(), rand()) - 0.5; // -0.5 to 0.5
+            vec3 lightPos = vec3(rLight.x * 0.5, 1.99, rLight.y * 0.5);
+            
+            vec3 L = lightPos - p;
+            float distSq = dot(L, L);
+            float dist = sqrt(distSq);
+            L /= dist; // Normalize
+            
+            // Visibility Check
+            Ray shadowRay = Ray(nextRo, L);
+            Hit sh = intersect(shadowRay);
+            
+            // If nothing hit (or hit strictly further than light), it's visible
+            // Note: Our intersect returns light at dist, so checking sh.t >= dist - eps
+            bool visible = true;
+            if (sh.t < dist - 0.01) visible = false;
+            
+            if (visible) {
+                float cosTheta = max(0.0, dot(n, L));
+                float cosLight = max(0.0, dot(lightN, -L));
+                
+                if (cosTheta > 0.0 && cosLight > 0.0) {
+                    // BRDF * Emission * GeometryTerm / PDF
+                    // Lambertian BRDF = albedo / PI
+                    // PDF = 1 / Area
+                    // GeometryTerm = cosTheta * cosLight / distSq
+                    vec3 directLight = (albedo / PI) * lightEmission * (cosTheta * cosLight / distSq) * lightArea;
+                    radiance += throughput * directLight;
+                }
+            }
+            
+            // 2. Indirect Ray (standard path tracing)
+            nextRd = cosineSampleHemisphere(n);
             throughput *= albedo;
+            // Since we explicitly sampled direct light, we shouldn't add it again if we randomly hit it
+            // Logic handled in next bounce check (h.id == 6)
         }
+        
+        rd = nextRd;
+        ro = nextRo;
         
         // Russian Roulette
         if (i > 3) {
