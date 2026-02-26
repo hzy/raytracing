@@ -1,129 +1,140 @@
 import './style.css'
-import vertexShaderSource from './shaders/vertex.glsl?raw'
-import fragmentShaderSource from './shaders/fragment.glsl?raw'
-import displayFragmentSource from './shaders/display.glsl?raw'
+import pathtraceWGSL from './shaders/pathtrace.wgsl?raw'
+import displayWGSL from './shaders/display.wgsl?raw'
 
 const canvas = document.getElementById('gl-canvas') as HTMLCanvasElement
-const gl = canvas.getContext('webgl2', { antialias: false }) as WebGL2RenderingContext
 const sampleCountEl = document.getElementById('sample-count') as HTMLSpanElement
 
-if (!gl) {
-  alert('WebGL2 not supported')
-  throw new Error('WebGL2 not supported')
+// WebGPU Init
+const adapter = await navigator.gpu.requestAdapter()
+if (!adapter) {
+  alert('WebGPU not supported')
+  throw new Error('WebGPU not supported')
 }
 
-// Extensions
-const ext = gl.getExtension('EXT_color_buffer_float')
-if (!ext) {
-  alert('EXT_color_buffer_float not supported')
-  throw new Error('EXT_color_buffer_float not supported')
-}
+const device = await adapter.requestDevice()
+const context = canvas.getContext('webgpu') as GPUCanvasContext
 
-// Shader Utils
-function createShader(gl: WebGL2RenderingContext, type: number, source: string) {
-  const shader = gl.createShader(type)!
-  gl.shaderSource(shader, source)
-  gl.compileShader(shader)
-  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    console.error(gl.getShaderInfoLog(shader))
-    gl.deleteShader(shader)
-    return null
-  }
-  return shader
-}
+const presentationFormat: GPUTextureFormat = 'rgba16float'
 
-function createProgram(gl: WebGL2RenderingContext, vsSource: string, fsSource: string) {
-  const vs = createShader(gl, gl.VERTEX_SHADER, vsSource)
-  const fs = createShader(gl, gl.FRAGMENT_SHADER, fsSource)
-  if (!vs || !fs) return null
+context.configure({
+  device,
+  format: presentationFormat,
+  alphaMode: 'opaque',
+  toneMapping: { mode: 'extended' },
+})
 
-  const program = gl.createProgram()!
-  gl.attachShader(program, vs)
-  gl.attachShader(program, fs)
-  gl.linkProgram(program)
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    console.error(gl.getProgramInfoLog(program))
-    return null
-  }
-  return program
-}
+// Uniform Buffer (48 bytes)
+const uniformBuffer = device.createBuffer({
+  size: 48,
+  usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+})
+const uniformData = new ArrayBuffer(48)
+const uniformF32 = new Float32Array(uniformData)
+const uniformU32 = new Uint32Array(uniformData)
 
-// Programs
-const traceProgram = createProgram(gl, vertexShaderSource, fragmentShaderSource)!
-const displayProgram = createProgram(gl, vertexShaderSource, displayFragmentSource)!
+// Bind Group Layouts
+const traceBindGroupLayout = device.createBindGroupLayout({
+  entries: [
+    { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+    { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
+  ],
+})
 
-// Fullscreen Quad
-const quadVao = gl.createVertexArray()
-const quadVbo = gl.createBuffer()
-gl.bindVertexArray(quadVao)
-gl.bindBuffer(gl.ARRAY_BUFFER, quadVbo)
-gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
-  -1, -1,
-   1, -1,
-  -1,  1,
-  -1,  1,
-   1, -1,
-   1,  1,
-]), gl.STATIC_DRAW)
-gl.enableVertexAttribArray(0)
-gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)
+const displayBindGroupLayout = device.createBindGroupLayout({
+  entries: [
+    { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
+  ],
+})
 
-// Textures & Framebuffers (Ping-Pong)
+// Shader Modules
+const traceModule = device.createShaderModule({ code: pathtraceWGSL })
+const displayModule = device.createShaderModule({ code: displayWGSL })
+
+// Render Pipelines
+const tracePipeline = device.createRenderPipeline({
+  layout: device.createPipelineLayout({ bindGroupLayouts: [traceBindGroupLayout] }),
+  vertex: { module: traceModule, entryPoint: 'vs_main' },
+  fragment: {
+    module: traceModule,
+    entryPoint: 'fs_main',
+    targets: [{ format: 'rgba32float' }],
+  },
+  primitive: { topology: 'triangle-list' },
+})
+
+const displayPipeline = device.createRenderPipeline({
+  layout: device.createPipelineLayout({ bindGroupLayouts: [displayBindGroupLayout] }),
+  vertex: { module: displayModule, entryPoint: 'vs_main' },
+  fragment: {
+    module: displayModule,
+    entryPoint: 'fs_main',
+    targets: [{ format: presentationFormat }],
+  },
+  primitive: { topology: 'triangle-list' },
+})
+
+// State
 let width = canvas.clientWidth
 let height = canvas.clientHeight
 let frameCount = 0
 let pingPong = 0
-const textures: WebGLTexture[] = []
-const framebuffers: WebGLFramebuffer[] = []
+const accumulationTextures: GPUTexture[] = []
+let traceBindGroups: GPUBindGroup[] = []
+let displayBindGroups: GPUBindGroup[] = []
 
-function createFramebufferTexture(w: number, h: number) {
-  const tex = gl.createTexture()!
-  gl.bindTexture(gl.TEXTURE_2D, tex)
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, w, h, 0, gl.RGBA, gl.FLOAT, null)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+function createResources(w: number, h: number) {
+  accumulationTextures.forEach(t => t.destroy())
+  accumulationTextures.length = 0
 
-  const fb = gl.createFramebuffer()!
-  gl.bindFramebuffer(gl.FRAMEBUFFER, fb)
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
-  
-  return { tex, fb }
+  for (let i = 0; i < 2; i++) {
+    accumulationTextures.push(device.createTexture({
+      size: [w, h],
+      format: 'rgba32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    }))
+  }
+
+  traceBindGroups = [0, 1].map(i =>
+    device.createBindGroup({
+      layout: traceBindGroupLayout,
+      entries: [
+        { binding: 0, resource: { buffer: uniformBuffer } },
+        { binding: 1, resource: accumulationTextures[1 - i].createView() },
+      ],
+    })
+  )
+
+  displayBindGroups = [0, 1].map(i =>
+    device.createBindGroup({
+      layout: displayBindGroupLayout,
+      entries: [
+        { binding: 0, resource: accumulationTextures[i].createView() },
+      ],
+    })
+  )
 }
 
 function resize() {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2); // Cap at 2x for performance
+  const dpr = Math.min(devicePixelRatio || 1, 2)
   width = canvas.clientWidth * dpr
   height = canvas.clientHeight * dpr
   canvas.width = width
   canvas.height = height
-  
-  // Recreate buffers
-  textures.forEach(t => gl.deleteTexture(t))
-  framebuffers.forEach(f => gl.deleteFramebuffer(f))
-  textures.length = 0
-  framebuffers.length = 0
-
-  for (let i = 0; i < 2; i++) {
-    const { tex, fb } = createFramebufferTexture(width, height)
-    textures.push(tex)
-    framebuffers.push(fb)
-  }
-  
+  createResources(width, height)
   frameCount = 0
 }
 
 window.addEventListener('resize', resize)
 resize()
 
-// Camera State
+// Camera
 const camera = {
   phi: 1.5,
   theta: 0.0,
   radius: 6.0,
-  target: [0, 1.0, 0], // Looking at center of cornell box (usually box is 0-2 height)
-  pos: [0, 0, 0]
+  target: [0, 1.0, 0] as number[],
+  pos: [0, 0, 0] as number[],
 }
 
 let dragging = false
@@ -138,12 +149,10 @@ canvas.addEventListener('mousemove', e => {
   const dy = e.clientY - lastY
   lastX = e.clientX
   lastY = e.clientY
-
   camera.theta -= dx * 0.01
   camera.phi += dy * 0.01
   camera.phi = Math.max(0.1, Math.min(Math.PI - 0.1, camera.phi))
-  
-  frameCount = 0 // Reset accumulation
+  frameCount = 0
 })
 
 canvas.addEventListener('wheel', e => {
@@ -161,53 +170,63 @@ function updateCamera() {
   camera.pos = [x, y + camera.target[1], z]
 }
 
-// Rendering Loop
+function writeUniforms(time: number) {
+  uniformF32[0] = time
+  uniformU32[1] = frameCount
+  uniformF32[2] = width
+  uniformF32[3] = height
+  uniformF32[4] = camera.pos[0]
+  uniformF32[5] = camera.pos[1]
+  uniformF32[6] = camera.pos[2]
+  // [7] padding
+  uniformF32[8] = camera.target[0]
+  uniformF32[9] = camera.target[1]
+  uniformF32[10] = camera.target[2]
+  // [11] padding
+  device.queue.writeBuffer(uniformBuffer, 0, uniformData)
+}
+
+// Render Loop
 function render(time: number) {
   updateCamera()
-  
-  // 1. Path Tracing Pass
-  gl.useProgram(traceProgram)
-  gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffers[pingPong])
-  gl.viewport(0, 0, width, height)
-  
-  // Uniforms
-  const uTime = gl.getUniformLocation(traceProgram, 'uTime')
-  const uResolution = gl.getUniformLocation(traceProgram, 'uResolution')
-  const uFrame = gl.getUniformLocation(traceProgram, 'uFrame')
-  const uTexture = gl.getUniformLocation(traceProgram, 'uTexture')
-  const uCameraPos = gl.getUniformLocation(traceProgram, 'uCameraPos')
-  const uCameraTarget = gl.getUniformLocation(traceProgram, 'uCameraTarget')
-  
-  gl.uniform1f(uTime, time * 0.001)
-  gl.uniform2f(uResolution, width, height)
-  gl.uniform1i(uFrame, frameCount)
-  gl.uniform3fv(uCameraPos, camera.pos)
-  gl.uniform3fv(uCameraTarget, camera.target)
-  
-  // Bind previous frame texture
-  gl.activeTexture(gl.TEXTURE0)
-  gl.bindTexture(gl.TEXTURE_2D, textures[1 - pingPong])
-  gl.uniform1i(uTexture, 0)
-  
-  gl.bindVertexArray(quadVao)
-  gl.drawArrays(gl.TRIANGLES, 0, 6)
-  
-  // 2. Display Pass
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-  gl.viewport(0, 0, width, height)
-  gl.useProgram(displayProgram)
-  
-  gl.activeTexture(gl.TEXTURE0)
-  gl.bindTexture(gl.TEXTURE_2D, textures[pingPong])
-  gl.uniform1i(gl.getUniformLocation(displayProgram, 'uTexture'), 0)
-  
-  gl.drawArrays(gl.TRIANGLES, 0, 6)
-  
-  // Update State
+  writeUniforms(time * 0.001)
+
+  const commandEncoder = device.createCommandEncoder()
+
+  // Pass 1: Path Trace
+  const tracePass = commandEncoder.beginRenderPass({
+    colorAttachments: [{
+      view: accumulationTextures[pingPong].createView(),
+      loadOp: 'clear' as const,
+      storeOp: 'store' as const,
+      clearValue: { r: 0, g: 0, b: 0, a: 1 },
+    }],
+  })
+  tracePass.setPipeline(tracePipeline)
+  tracePass.setBindGroup(0, traceBindGroups[pingPong])
+  tracePass.draw(3)
+  tracePass.end()
+
+  // Pass 2: Display (HDR10)
+  const displayPass = commandEncoder.beginRenderPass({
+    colorAttachments: [{
+      view: context.getCurrentTexture().createView(),
+      loadOp: 'clear' as const,
+      storeOp: 'store' as const,
+      clearValue: { r: 0, g: 0, b: 0, a: 1 },
+    }],
+  })
+  displayPass.setPipeline(displayPipeline)
+  displayPass.setBindGroup(0, displayBindGroups[pingPong])
+  displayPass.draw(3)
+  displayPass.end()
+
+  device.queue.submit([commandEncoder.finish()])
+
   pingPong = 1 - pingPong
   frameCount++
   sampleCountEl.innerText = frameCount.toString()
-  
+
   requestAnimationFrame(render)
 }
 
