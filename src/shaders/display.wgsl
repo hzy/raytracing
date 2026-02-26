@@ -1,4 +1,6 @@
-// Display Shader with HDR10 Output (BT.2020 + PQ OETF)
+// Display Shader — HDR10 Output
+// Canvas is rgba16float + toneMapping: extended
+// Output linear light in BT.2020 gamut; browser/OS handles PQ encoding for HDR displays
 
 struct VertexOutput {
   @builtin(position) position: vec4f,
@@ -17,7 +19,7 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOutput {
 
 @group(0) @binding(0) var accumulated: texture_2d<f32>;
 
-// sRGB (Rec.709) to BT.2020 color space conversion
+// Linear Rec.709 (sRGB primaries) -> Linear BT.2020
 fn srgb_to_bt2020(c: vec3f) -> vec3f {
   let m = mat3x3f(
     vec3f(0.6274, 0.0691, 0.0164),
@@ -27,40 +29,18 @@ fn srgb_to_bt2020(c: vec3f) -> vec3f {
   return m * c;
 }
 
-// PQ (ST 2084) OETF constants
-const PQ_M1: f32 = 0.1593017578125;
-const PQ_M2: f32 = 78.84375;
-const PQ_C1: f32 = 0.8359375;
-const PQ_C2: f32 = 18.8515625;
-const PQ_C3: f32 = 18.6875;
-
-// ITU-R BT.2408 reference white
-const SDR_WHITE_NITS: f32 = 203.0;
-const PQ_MAX_NITS: f32 = 10000.0;
-
-fn pq_oetf(linear: f32) -> f32 {
-  let y = pow(max(linear, 0.0), PQ_M1);
-  return pow((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y), PQ_M2);
-}
-
-fn pq_oetf_vec3(c: vec3f) -> vec3f {
-  return vec3f(pq_oetf(c.x), pq_oetf(c.y), pq_oetf(c.z));
-}
-
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4f {
   let pixel = vec2u(in.position.xy);
   let color = textureLoad(accumulated, pixel, 0).rgb;
-  let clamped = max(color, vec3f(0.0));
+  let linear = max(color, vec3f(0.0));
 
-  // Linear sRGB -> Linear BT.2020
-  let bt2020 = srgb_to_bt2020(clamped);
+  // Convert gamut: linear sRGB -> linear BT.2020
+  let bt2020 = srgb_to_bt2020(linear);
 
-  // Scale to PQ normalized range (1.0 = SDR_WHITE_NITS cd/m²)
-  let scaled = bt2020 * (SDR_WHITE_NITS / PQ_MAX_NITS);
-
-  // Apply PQ OETF
-  let pq = pq_oetf_vec3(scaled);
-
-  return vec4f(pq, 1.0);
+  // Output linear light directly.
+  // With rgba16float + toneMapping: extended, values > 1.0 are HDR highlights.
+  // 1.0 = SDR reference white. The path tracer's light (15.0) will appear
+  // as bright HDR specular. Browser/OS applies PQ for HDR10 displays.
+  return vec4f(bt2020, 1.0);
 }
